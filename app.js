@@ -145,7 +145,7 @@ const state = {
   me: null, initData: '', route: '', navStack: [],
   feedTab: 'foryou', feedItems: [], feedCursor: null, feedDone: false,
   pops: [], stripShorts: [], itemCache: new Map(), viewed: new Set(),
-  unreadNotifs: 0, pendingVideos: null, createMode: 'post',
+  unreadNotifs: 0, pendingVideos: null, createMode: 'post', onboarding: false,
   observers: []
 };
 function cacheItem(item) {
@@ -245,7 +245,7 @@ function listOf(data, keys) {
 }
 /* Normalize user / item shapes in one place so every screen behaves the same. */
 function normUser(u) {
-  if (!u) return { id: '', username: '', telegramUsername: '', displayName: 'TelePop user', photoUrl: '', verified: false, isFollowing: false };
+  if (!u) return { id: '', username: '', telegramUsername: '', displayName: 'TelePop user', photoUrl: '', bannerUrl: '', hasCustomPhoto: false, bio: '', verified: false, isFollowing: false, isBlocked: false, notifyBot: true, onboarded: undefined, createdAt: '', counts: { followers: 0, following: 0, posts: 0, shorts: 0, likes: 0 } };
   const c = u.counts || {};
   return {
     id: u.id != null ? u.id : (u.userId != null ? u.userId : ''),
@@ -260,10 +260,15 @@ function normUser(u) {
     notifyBot: u.notifyBot == null ? true : !!u.notifyBot,
     isFollowing: !!(u.isFollowing || u.following),
     isBlocked: !!(u.isBlocked || u.blocked),
+    /* Owner-only, may be absent on an old backend: keep undefined then,
+       needsOnboarding() tells "absent" apart from an explicit false. */
+    onboarded: typeof u.onboarded === 'boolean' ? u.onboarded : undefined,
+    createdAt: u.createdAt || u.created_at || '',
     counts: {
       followers: c.followers != null ? c.followers : (u.followersCount || 0),
       following: c.following != null ? c.following : (u.followingCount || 0),
       posts: c.posts != null ? c.posts : (u.postsCount || 0),
+      shorts: c.shorts != null ? c.shorts : (u.shortsCount || 0),
       likes: c.likes != null ? c.likes : (u.likesCount || 0)
     }
   };
@@ -2365,61 +2370,649 @@ function openCropper(file, opts) {
     img.src = url;
   });
 }
+/* ---------- Onboarding (first-run setup) ---------- */
+/* Merge a /api/me response into state.me without losing fields the
+   response omitted (a partial user object must not wipe onboarded,
+   createdAt or counts that auth already gave us). */
+function applyMeResponse(d) {
+  const raw = (d && (d.user || d)) || null;
+  if (!raw || typeof raw !== 'object') return state.me;
+  const prev = state.me;
+  const next = normUser(raw);
+  if (next.onboarded === undefined && prev) next.onboarded = prev.onboarded;
+  if (!next.createdAt && prev) next.createdAt = prev.createdAt;
+  if (!raw.counts && prev && prev.counts) next.counts = prev.counts;
+  state.me = next;
+  return next;
+}
+function onboardingStorageKey() {
+  const id = state.me && (state.me.id !== '' && state.me.id != null ? state.me.id : state.me.username);
+  return id ? 'telepop_onboarded_' + id : '';
+}
+function markOnboardedLocal() {
+  const key = onboardingStorageKey();
+  if (key) { try { localStorage.setItem(key, '1'); } catch (e) {} }
+}
+function needsOnboarding() {
+  if (!state.me) return false;
+  const key = onboardingStorageKey();
+  if (!key) return false;
+  try { if (localStorage.getItem(key)) return false; } catch (e) {}
+  if (state.me.onboarded === true) { markOnboardedLocal(); return false; }
+  if (state.me.onboarded === false) return true;
+  /* Old backend (no onboarded field): only brand-new, untouched accounts
+     see setup — no posts, no Shorts, no bio, created under 48h ago.
+     Existing users are never dragged through onboarding. */
+  const c = state.me.counts || {};
+  if ((c.posts || 0) > 0 || (c.shorts || 0) > 0 || (state.me.bio || '').trim()) return false;
+  if (!state.me.createdAt) return false;
+  let t = typeof state.me.createdAt === 'number' ? state.me.createdAt : Date.parse(state.me.createdAt);
+  if (!t || isNaN(t)) return false;
+  if (t < 1e12) t *= 1000; /* epoch seconds, not milliseconds */
+  return (Date.now() - t) < 48 * 60 * 60 * 1000;
+}
+/* Re-encode JPEG/WebP through canvas before upload: strips EXIF data
+   (including GPS) the raw camera file carries. GIFs pass through. */
+function cleanImageFile(file) {
+  if (!file || !/^image\/(jpeg|webp)$/.test(file.type || '')) return Promise.resolve(file);
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, 2048 / Math.max(img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(blob => {
+          URL.revokeObjectURL(url);
+          resolve(blob && blob.size ? new File([blob], 'photo.jpg', { type: 'image/jpeg' }) : file);
+        }, 'image/jpeg', 0.9);
+      } catch (e) { URL.revokeObjectURL(url); resolve(file); }
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+    img.src = url;
+  });
+}
+function renderOnboarding() {
+  state.onboarding = true;
+  if (tg && tg.BackButton) { try { tg.BackButton.hide(); } catch (e) {} }
+  const TOTAL = 7;
+  let step = 0;
+  let finishing = false;
+  const draft = { postText: '', postImage: null, postPreview: '' };
+
+  function next() { step++; renderStep(); }
+  function prev() { if (step > 0) { step--; renderStep(); } }
+  async function patchMe(body) {
+    const d = await api('/api/me', { method: 'PATCH', body });
+    applyMeResponse(d);
+  }
+  async function finish() {
+    if (finishing) return;
+    finishing = true;
+    markOnboardedLocal();
+    /* Best effort: the local flag already protects this device, so a
+       slow or old backend must never trap the user on the last step. */
+    await Promise.race([
+      api('/api/me', { method: 'PATCH', body: { onboarded: true } })
+        .then(d => applyMeResponse(d)).catch(() => {}),
+      new Promise(r => setTimeout(r, 3000))
+    ]);
+    if (state.me) state.me.onboarded = true;
+    state.onboarding = false;
+    toast('Welcome to TelePop'); haptic('success');
+    if (location.hash !== '#/feed') history.replaceState(null, '', '#/feed');
+    route();
+  }
+  function shell() {
+    const scr = screenEl('onboarding');
+    scr.classList.add('ob-screen');
+    const top = el('div', 'ob-top');
+    if (step > 0) {
+      const b = btn('ob-back', null, prev, 'Back');
+      b.appendChild(iconEl('chev'));
+      top.appendChild(b);
+    } else top.appendChild(el('span', 'ob-back-spacer'));
+    const track = el('div', 'ob-progress');
+    const fill = el('i');
+    fill.style.width = ((step + 1) / TOTAL * 100) + '%';
+    track.appendChild(fill);
+    top.append(track, el('span', 'ob-stepcount', (step + 1) + ' / ' + TOTAL));
+    const body = el('div', 'ob-body');
+    const foot = el('div', 'ob-foot');
+    scr.append(top, body, foot);
+    setScreen(scr, null);
+    return { body, foot };
+  }
+  function heading(body, title, sub) {
+    body.appendChild(el('h1', 'ob-title', title));
+    if (sub) body.appendChild(el('p', 'ob-sub', sub));
+  }
+  /* Primary button with busy state. fn throws to stay on the step with
+     an error toast; stillDisabled() re-decides the disabled state after
+     an error (e.g. username taken) instead of blindly re-enabling. */
+  function primary(foot, label, fn, busyLabel, stillDisabled) {
+    const b = btn('btn-grad ob-primary', label, async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      b.textContent = busyLabel || 'Please wait…';
+      try { await fn(); }
+      catch (err) {
+        toast(err.message, true); haptic('error');
+        b.textContent = label;
+        b.disabled = stillDisabled ? !!stillDisabled() : false;
+      }
+    });
+    foot.appendChild(b);
+    return b;
+  }
+  function skipLink(foot, label, fn) {
+    const b = btn('ob-skip', label || 'Skip', fn);
+    foot.appendChild(b);
+    return b;
+  }
+  function focusSoon(input) { setTimeout(() => { try { input.focus(); } catch (e) {} }, 90); }
+
+  function stepWelcome() {
+    const { body, foot } = shell();
+    const wrap = el('div', 'ob-welcome');
+    const logo = el('div', 'ob-logo');
+    const img = el('img'); img.src = 'logo.svg'; img.alt = 'TelePop';
+    logo.appendChild(img);
+    const h1 = el('h1', 'ob-title ob-welcome-title');
+    h1.append(document.createTextNode('Welcome to Tele'), el('span', 'pop', 'Pop'));
+    wrap.append(logo, h1,
+      el('p', 'ob-sub', 'The feed Telegram was missing. Set up your profile in about a minute.'));
+    const perks = el('div', 'ob-perks');
+    [['comment', 'Share posts and photos with everyone'],
+     ['shorts', 'Watch and upload full-screen Shorts'],
+     ['user', 'Follow people and grow your audience']].forEach(([icon, text]) => {
+      const row = el('div', 'ob-perk');
+      const pic = el('span', 'pic'); pic.appendChild(iconEl(icon));
+      row.append(pic, el('span', null, text));
+      perks.appendChild(row);
+    });
+    wrap.appendChild(perks);
+    body.appendChild(wrap);
+    primary(foot, 'Get started', async () => { haptic('light'); next(); });
+  }
+
+  function stepUsername() {
+    const { body, foot } = shell();
+    heading(body, 'Pick your username',
+      'This is your TelePop address. People will find you as @username.');
+    const normalize = v => String(v || '').replace(/^@+/, '').toLowerCase();
+    const current = normalize(state.me && state.me.username);
+    const field = el('div', 'ob-field');
+    field.appendChild(el('span', 'at', '@'));
+    const input = document.createElement('input');
+    input.type = 'text'; input.value = current; input.maxLength = 32;
+    input.placeholder = 'username';
+    input.setAttribute('autocapitalize', 'none');
+    input.setAttribute('autocomplete', 'username');
+    input.setAttribute('spellcheck', 'false');
+    input.setAttribute('aria-label', 'Username');
+    field.appendChild(input);
+    const status = el('div', 'ob-status');
+    status.setAttribute('aria-live', 'polite');
+    body.append(field, status);
+    /* 'current' | 'checking' | 'available' | 'taken' | 'invalid' | 'error' */
+    let usernameState = 'current';
+    let busy = false, timer = null, seq = 0;
+    const cont = primary(foot, 'Continue', async () => {
+      const value = normalize(input.value.trim());
+      if (!/^[a-z0-9_]{3,32}$/.test(value)) {
+        throw new Error('Username must be 3-32 characters: lowercase letters, numbers and underscores only.');
+      }
+      if (value !== current && usernameState !== 'available') {
+        throw new Error(status.textContent || 'Please choose an available username.');
+      }
+      busy = true;
+      try {
+        if (value !== current) await patchMe({ username: value });
+        next();
+      } finally { busy = false; }
+    }, 'Saving…', () => !(usernameState === 'current' || usernameState === 'available'));
+    function setStatus(st, text) {
+      usernameState = st;
+      status.textContent = text || '';
+      status.className = 'ob-status' +
+        (st === 'available' ? ' ok' :
+          st === 'taken' || st === 'invalid' || st === 'error' ? ' err' : '');
+      if (!busy) cont.disabled = !(st === 'current' || st === 'available');
+    }
+    input.addEventListener('input', () => {
+      const raw = input.value;
+      const folded = normalize(raw);
+      if (folded !== raw) {
+        const pos = input.selectionStart;
+        input.value = folded;
+        if (pos != null) {
+          const p = Math.max(0, pos - (raw.length - folded.length));
+          try { input.setSelectionRange(p, p); } catch (e) {}
+        }
+      }
+      const value = folded.trim();
+      const mySeq = ++seq;
+      clearTimeout(timer);
+      if (value === current) { setStatus('current', ''); return; }
+      if (!value) { setStatus('invalid', 'Username is required.'); return; }
+      if (!/^[a-z0-9_]{3,32}$/.test(value)) {
+        setStatus('invalid',
+          'Username must be 3-32 characters: lowercase letters, numbers and underscores only.');
+        return;
+      }
+      setStatus('checking', 'Checking availability…');
+      timer = setTimeout(async () => {
+        try {
+          const d = await api('/api/username-available?username=' + encodeURIComponent(value));
+          if (mySeq !== seq || normalize(input.value.trim()) !== value) return;
+          if (d && d.available) setStatus('available', 'Username is available');
+          else if (d && d.reasonCode === 'taken') setStatus('taken', 'Username is taken');
+          else setStatus('invalid', (d && d.reason) ||
+            'Username must be 3-32 characters: lowercase letters, numbers and underscores only.');
+        } catch (err) {
+          if (mySeq !== seq || normalize(input.value.trim()) !== value) return;
+          setStatus('error', 'Could not check this username. Please try again.');
+        }
+      }, 400);
+    });
+    focusSoon(input);
+  }
+
+  function stepName() {
+    const { body, foot } = shell();
+    heading(body, 'Your display name', 'This is the name people see on your posts and profile.');
+    const field = el('div', 'ob-field');
+    const input = document.createElement('input');
+    input.type = 'text'; input.maxLength = 50;
+    input.value = (state.me && state.me.displayName) || '';
+    input.placeholder = 'Display name';
+    input.setAttribute('aria-label', 'Display name');
+    const counter = el('span', 'ob-count', input.value.length + ' / 50');
+    field.append(input, counter);
+    body.appendChild(field);
+    const cont = primary(foot, 'Continue', async () => {
+      const value = input.value.trim();
+      if (!value) throw new Error('Display name cannot be empty.');
+      if (value !== ((state.me && state.me.displayName) || '')) {
+        await patchMe({ displayName: value });
+      }
+      next();
+    }, 'Saving…', () => !input.value.trim());
+    cont.disabled = !input.value.trim();
+    input.addEventListener('input', () => {
+      counter.textContent = input.value.length + ' / 50';
+      cont.disabled = !input.value.trim();
+    });
+    focusSoon(input);
+  }
+
+  /* Shared photo/banner step: pick (label tap opens the file picker
+     natively), crop, upload immediately. Continue unlocks once an
+     image exists; Skip always moves on. */
+  function stepImage(kind) {
+    const isPhoto = kind === 'photo';
+    const { body, foot } = shell();
+    heading(body, isPhoto ? 'Add a profile photo' : 'Add a profile banner',
+      isPhoto ? 'A clear photo helps people recognise you across TelePop.'
+              : 'A wide cover image for the top of your profile.');
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/jpeg,image/png,image/webp,image/gif';
+    input.className = 'sr-only';
+    input.id = 'ob-' + kind + '-input';
+    const preview = el('label', isPhoto ? 'ob-photo' : 'ob-banner');
+    preview.htmlFor = input.id;
+    preview.setAttribute('aria-label', isPhoto ? 'Choose profile photo' : 'Choose profile banner');
+    const action = el('label', 'ob-secondary');
+    action.htmlFor = input.id;
+    const wrap = el('div', isPhoto ? 'ob-photo-wrap' : 'ob-banner-wrap');
+    wrap.append(preview, action, input);
+    body.appendChild(wrap);
+    let busy = false, objectUrl = '';
+    const hasImage = () => !!(state.me && (isPhoto ? state.me.photoUrl : state.me.bannerUrl));
+    function paint(url) {
+      preview.innerHTML = '';
+      const resolved = mediaUrl(url);
+      if (isPhoto) {
+        const user = Object.assign({}, state.me, { photoUrl: url || '' });
+        preview.appendChild(avatar(user, 'ob-photo-av'));
+        const badge = el('span', 'ob-photo-badge');
+        badge.appendChild(iconEl('camera'));
+        preview.appendChild(badge);
+      } else {
+        if (resolved) {
+          const img = el('img'); img.src = resolved; img.alt = '';
+          img.addEventListener('error', () => img.remove());
+          preview.appendChild(img);
+        }
+        const cam = el('span', 'ob-banner-cam');
+        cam.appendChild(iconEl('camera'));
+        preview.appendChild(cam);
+      }
+      action.innerHTML = '';
+      action.append(iconEl('camera'),
+        el('span', null, (hasImage() ? 'Change ' : 'Add ') + (isPhoto ? 'photo' : 'banner')));
+    }
+    paint(isPhoto ? state.me.photoUrl : state.me.bannerUrl);
+    const cont = primary(foot, 'Continue', async () => { next(); });
+    cont.disabled = !hasImage();
+    const skip = skipLink(foot, 'Skip', () => { if (!busy) next(); });
+    input.addEventListener('change', async () => {
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (!file || busy) return;
+      if (file.size > 20 * 1024 * 1024) {
+        toast('This ' + kind + ' is over 20 MB.', true); return;
+      }
+      if (!/^image\/(jpeg|png|webp|gif)$/.test(file.type || '')) {
+        toast((isPhoto ? 'Photo' : 'Banner') + ' must be JPEG, PNG, WebP or GIF.', true);
+        return;
+      }
+      const cropped = await openCropper(file, isPhoto
+        ? { title: 'Crop photo', shape: 'circle', aspect: 1, outW: 512, outH: 512 }
+        : { title: 'Crop banner', shape: 'rect', aspect: 3, outW: 1500, outH: 500 });
+      if (!cropped) return;
+      busy = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = URL.createObjectURL(cropped);
+      paint(objectUrl);
+      preview.classList.add('busy'); action.classList.add('busy');
+      cont.disabled = true; skip.disabled = true;
+      action.lastChild.textContent = 'Uploading…';
+      try {
+        const form = new FormData();
+        form.append(kind, cropped, kind + '.jpg');
+        const d = await api('/api/me/' + kind, { method: 'POST', form });
+        applyMeResponse(d);
+        paint(isPhoto ? state.me.photoUrl : state.me.bannerUrl);
+        toast((isPhoto ? 'Photo' : 'Banner') + ' updated'); haptic('success');
+      } catch (err) {
+        paint(isPhoto ? state.me.photoUrl : state.me.bannerUrl);
+        toast(err.message, true); haptic('error');
+      } finally {
+        busy = false;
+        preview.classList.remove('busy'); action.classList.remove('busy');
+        cont.disabled = !hasImage(); skip.disabled = false;
+        if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = ''; }
+      }
+    });
+  }
+
+  function stepBio() {
+    const { body, foot } = shell();
+    heading(body, 'Write a short bio', 'One line about you. You can change it any time.');
+    const ta = document.createElement('textarea');
+    ta.className = 'ob-textarea';
+    ta.maxLength = 160; ta.rows = 4;
+    ta.value = (state.me && state.me.bio) || '';
+    ta.placeholder = 'e.g. Photographer. Coffee first, captions later.';
+    ta.setAttribute('aria-label', 'Bio');
+    const countRow = el('div', 'ob-countrow');
+    const counter = el('span', 'ob-count', ta.value.length + ' / 160');
+    countRow.appendChild(counter);
+    body.append(ta, countRow);
+    primary(foot, 'Continue', async () => {
+      const value = ta.value.trim();
+      if (value !== ((state.me && state.me.bio) || '')) await patchMe({ bio: value });
+      next();
+    }, 'Saving…');
+    skipLink(foot, 'Skip', () => next());
+    ta.addEventListener('input', () => {
+      counter.textContent = ta.value.length + ' / 160';
+    });
+    focusSoon(ta);
+  }
+
+  function stepFirstPost() {
+    const { body, foot } = shell();
+    heading(body, 'Make your first post', 'Say hello to TelePop. Your post appears in the feed.');
+    const card = el('div', 'ob-composer');
+    const topRow = el('div', 'ob-composer-top');
+    topRow.appendChild(avatar(state.me, 'av', 44));
+    const ta = document.createElement('textarea');
+    ta.maxLength = 280;
+    ta.value = draft.postText;
+    ta.placeholder = "What's popping?";
+    ta.setAttribute('aria-label', 'Post text');
+    topRow.appendChild(ta);
+    const previewBox = el('div');
+    const input = document.createElement('input');
+    input.type = 'file'; input.accept = 'image/*'; input.className = 'sr-only';
+    input.id = 'ob-post-input';
+    const bar = el('div', 'ob-composer-bar');
+    const attach = el('label', 'ob-attach');
+    attach.htmlFor = input.id;
+    attach.append(iconEl('image'), el('span', null, 'Add photo'));
+    const counter = el('span', 'ob-count', ta.value.length + ' / 280');
+    bar.append(attach, el('span', 'sp'), counter);
+    card.append(topRow, previewBox, bar, input);
+    body.appendChild(card);
+    const post = primary(foot, 'Post', async () => {
+      const text = ta.value.trim();
+      if (!text && !draft.postImage) throw new Error('Write something or add a photo first.');
+      const form = new FormData();
+      form.append('text', text);
+      if (draft.postImage) form.append('image', await cleanImageFile(draft.postImage));
+      await api('/api/posts', { method: 'POST', form });
+      haptic('success');
+      if (draft.postPreview) { URL.revokeObjectURL(draft.postPreview); draft.postPreview = ''; }
+      draft.postImage = null; draft.postText = '';
+      await finish();
+    }, 'Posting…', () => !ta.value.trim() && !draft.postImage);
+    const syncPost = () => { post.disabled = !ta.value.trim() && !draft.postImage; };
+    syncPost();
+    const skip = skipLink(foot, 'Skip for now', async () => {
+      skip.disabled = true; post.disabled = true;
+      skip.textContent = 'Finishing…';
+      await finish();
+    });
+    function paintPreview() {
+      previewBox.innerHTML = '';
+      if (!draft.postImage) return;
+      const pv = el('div', 'ob-preview');
+      const img = el('img'); img.src = draft.postPreview; img.alt = 'Selected photo';
+      const rm = btn('rm', null, () => {
+        draft.postImage = null;
+        if (draft.postPreview) { URL.revokeObjectURL(draft.postPreview); draft.postPreview = ''; }
+        paintPreview(); syncPost();
+      }, 'Remove photo');
+      rm.appendChild(iconEl('x'));
+      pv.append(img, rm);
+      previewBox.appendChild(pv);
+    }
+    paintPreview();
+    ta.addEventListener('input', () => {
+      draft.postText = ta.value;
+      counter.textContent = ta.value.length + ' / 280';
+      counter.classList.toggle('over', ta.value.length >= 260);
+      syncPost();
+    });
+    input.addEventListener('change', () => {
+      const file = input.files && input.files[0];
+      input.value = '';
+      if (!file) return;
+      if (file.size > 20 * 1024 * 1024) { toast('This photo is over 20 MB.', true); return; }
+      if (!/^image\//.test(file.type || '')) { toast('Please choose an image.', true); return; }
+      if (draft.postPreview) URL.revokeObjectURL(draft.postPreview);
+      draft.postImage = file;
+      draft.postPreview = URL.createObjectURL(file);
+      paintPreview(); syncPost();
+    });
+    focusSoon(ta);
+  }
+
+  function renderStep() {
+    window.scrollTo(0, 0);
+    switch (step) {
+      case 0: stepWelcome(); break;
+      case 1: stepUsername(); break;
+      case 2: stepName(); break;
+      case 3: stepImage('photo'); break;
+      case 4: stepImage('banner'); break;
+      case 5: stepBio(); break;
+      default: stepFirstPost();
+    }
+  }
+  renderStep();
+}
 function renderEditProfile() {
   const me = state.me || normUser(null);
   const scr = screenEl('edit');
-  scr.appendChild(subHeader('Edit profile', '#/profile'));
-  const form = el('div');
-  form.style.padding = '8px 16px 20px';
-  const mkField = (label, value, max, hint, multiline) => {
-    const f = el('div', 'field');
-    f.appendChild(el('label', null, label));
-    const input = multiline ? document.createElement('textarea') : document.createElement('input');
-    if (!multiline) input.type = 'text';
-    if (multiline) input.rows = 3;
-    input.value = value || '';
-    input.maxLength = max;
-    f.appendChild(input);
-    if (hint) f.appendChild(el('div', 'hint', hint));
-    form.appendChild(f);
+  scr.classList.add('ep-screen');
+  /* Usernames are lowercase-only: capitals fold to small letters as the user
+     types and a leading @ is stripped, so there is never a fight with the
+     keyboard. Availability is checked live (debounced) while typing. */
+  const normalizeUsernameInput = v => String(v || '').replace(/^@+/, '').toLowerCase();
+  const currentUsername = normalizeUsernameInput(me.username);
+  /* 'current' | 'checking' | 'available' | 'taken' | 'invalid' | 'error' */
+  let usernameState = 'current';
+  let saving = false;
+
+  /* ---- header: back, title, Save pill top-right (X-style) ---- */
+  const head = el('div', 'ep-head');
+  const backBtn = btn('ep-back', null, () => back('#/profile'), 'Back');
+  backBtn.appendChild(iconEl('chev'));
+  const save = btn('btn-grad ep-save', 'Save', onSave);
+  head.append(backBtn, el('h2', null, 'Edit profile'), save);
+  scr.appendChild(head);
+
+  /* ---- fields (built first so the avatar initial can read the name) ---- */
+  function mkInput(id, value, max, label) {
+    const input = document.createElement('input');
+    input.type = 'text'; input.id = id;
+    input.value = value || ''; input.maxLength = max;
+    input.setAttribute('aria-label', label);
     return input;
-  };
-  const photoField = el('div', 'field');
-  photoField.appendChild(el('label', null, 'Profile photo'));
+  }
+  const nameIn = mkInput('ep-name', me.displayName, 50, 'Display name');
+  const userIn = mkInput('ep-username', currentUsername, 32, 'Username');
+  userIn.setAttribute('autocapitalize', 'none');
+  userIn.setAttribute('autocomplete', 'username');
+  userIn.setAttribute('spellcheck', 'false');
+  const bioIn = document.createElement('textarea');
+  bioIn.id = 'ep-bio'; bioIn.rows = 3; bioIn.maxLength = 160;
+  bioIn.value = me.bio || '';
+  bioIn.setAttribute('aria-label', 'Bio');
+  /* Floating-label style box: small label inside the top, input below,
+     border turns blue on focus. */
+  function epField(labelText, input, max, prefix) {
+    const wrap = el('div', 'ep-fieldwrap');
+    const box = el('div', 'ep-field');
+    const lab = el('label', 'ep-label', labelText);
+    lab.htmlFor = input.id;
+    const row = el('div', 'ep-row');
+    if (prefix) row.appendChild(el('span', 'ep-prefix', prefix));
+    row.appendChild(input);
+    let counter = null;
+    if (max) {
+      counter = el('span', 'ep-count', input.value.length + ' / ' + max);
+      row.appendChild(counter);
+      input.addEventListener('input', () => {
+        counter.textContent = input.value.length + ' / ' + max;
+        counter.classList.toggle('over', input.value.length >= max - 10);
+      });
+    }
+    box.append(lab, row);
+    wrap.appendChild(box);
+    return wrap;
+  }
+  const nameField = epField('Name', nameIn, 50);
+  const userField = epField('Username', userIn, 32, '@');
+  const usernameStatus = el('div', 'ep-status');
+  usernameStatus.setAttribute('aria-live', 'polite');
+  userField.appendChild(usernameStatus);
+  const bioField = epField('Bio', bioIn, 160);
+
+  /* ---- hero: full-width banner, avatar overlapping bottom-left ---- */
   const photoInput = document.createElement('input');
   photoInput.type = 'file';
   photoInput.accept = 'image/jpeg,image/png,image/webp,image/gif';
   photoInput.className = 'sr-only';
-  photoInput.id = 'profile-photo-input';
-  const photoBtn = el('label', 'photo-edit');
-  photoBtn.htmlFor = 'profile-photo-input';
-  photoBtn.setAttribute('aria-label', 'Change profile photo');
-  const photoHint = el('div', 'hint', 'JPEG, PNG, WebP or GIF, up to 20 MB.');
-  const removePhoto = btn('banner-remove', 'Remove photo');
-  let photoObjectUrl = '';
-  function paintPhoto(url, hasCustom) {
-    photoBtn.innerHTML = '';
+  photoInput.setAttribute('aria-label', 'Choose profile photo');
+  const bannerInput = document.createElement('input');
+  bannerInput.type = 'file';
+  bannerInput.accept = 'image/jpeg,image/png,image/webp,image/gif';
+  bannerInput.className = 'sr-only';
+  bannerInput.setAttribute('aria-label', 'Choose profile banner');
+  const bannerBtn = btn('ep-banner', null, () => {
+    const items = [{
+      icon: 'camera',
+      label: me.bannerUrl ? 'Change banner' : 'Add banner',
+      fn: () => bannerInput.click()
+    }];
+    if (me.bannerUrl) {
+      items.push({ icon: 'trash', label: 'Remove banner', danger: true, fn: removeBanner });
+    }
+    menuSheet('Profile banner', items);
+  }, 'Edit profile banner');
+  const avatarBtn = btn('ep-avatar', null, () => {
+    const items = [{
+      icon: 'camera',
+      label: me.hasCustomPhoto ? 'Change photo' : 'Add photo',
+      fn: () => photoInput.click()
+    }];
+    if (me.hasCustomPhoto) {
+      items.push({ icon: 'trash', label: 'Remove photo', danger: true, fn: removePhoto });
+    }
+    menuSheet('Profile photo', items);
+  }, 'Edit profile photo');
+  const avatarRow = el('div', 'ep-avatar-row');
+  avatarRow.appendChild(avatarBtn);
+  scr.append(bannerBtn, avatarRow, photoInput, bannerInput);
+
+  function paintPhoto(url) {
+    avatarBtn.innerHTML = '';
+    const inner = el('span', 'ep-av-inner');
     const resolved = mediaUrl(url);
     if (resolved) {
       const img = el('img'); img.src = resolved; img.alt = '';
-      img.addEventListener('error', () => { img.remove(); photoBtn.classList.add('empty'); });
-      photoBtn.appendChild(img);
-      photoBtn.classList.remove('empty');
+      img.addEventListener('error', () => {
+        img.remove();
+        inner.textContent = ((nameIn.value || me.displayName || me.username || '?')
+          .trim().charAt(0) || '?').toUpperCase();
+      });
+      inner.appendChild(img);
     } else {
-      photoBtn.classList.add('empty');
-      photoBtn.appendChild(el('span', 'photo-edit-initial',
-        ((me.displayName || me.username || '?').trim().charAt(0) || '?').toUpperCase()));
+      inner.textContent = ((nameIn.value || me.displayName || me.username || '?')
+        .trim().charAt(0) || '?').toUpperCase();
     }
-    const overlay = el('span', 'photo-edit-label');
-    overlay.append(iconEl('camera'), el('span', null, resolved ? 'Change' : 'Add'));
-    photoBtn.appendChild(overlay);
-    removePhoto.style.display = hasCustom ? '' : 'none';
+    const badge = el('span', 'ep-cam-badge');
+    badge.appendChild(iconEl('camera'));
+    avatarBtn.append(inner, badge);
+  }
+  function paintBanner(url) {
+    bannerBtn.innerHTML = '';
+    const resolved = mediaUrl(url);
+    if (resolved) {
+      const img = el('img'); img.src = resolved; img.alt = '';
+      img.addEventListener('error', () => img.remove());
+      bannerBtn.appendChild(img);
+    }
+    const cam = el('span', 'ep-banner-cam');
+    cam.appendChild(iconEl('camera'));
+    bannerBtn.appendChild(cam);
   }
   function refreshNavAvatar() {
     const old = document.querySelector('.nav .navav');
     if (old && state.me) old.replaceWith(avatar(state.me, 'navav', 26));
   }
-  paintPhoto(me.photoUrl, me.hasCustomPhoto);
+  function setPhotoBusy(on) {
+    avatarBtn.disabled = on;
+    avatarBtn.classList.toggle('busy', on);
+  }
+  function setBannerBusy(on) {
+    bannerBtn.disabled = on;
+    bannerBtn.classList.toggle('busy', on);
+  }
+  paintPhoto(me.photoUrl);
+  paintBanner(me.bannerUrl);
+  nameIn.addEventListener('input', () => { if (!me.photoUrl) paintPhoto(''); });
+
+  let photoObjectUrl = '';
   photoInput.addEventListener('change', async () => {
     const file = photoInput.files && photoInput.files[0];
     photoInput.value = '';
@@ -2434,79 +3027,43 @@ function renderEditProfile() {
     if (!cropped) return;
     if (photoObjectUrl) URL.revokeObjectURL(photoObjectUrl);
     photoObjectUrl = URL.createObjectURL(cropped);
-    paintPhoto(photoObjectUrl, true);
-    photoBtn.classList.add('busy'); photoBtn.setAttribute('aria-disabled', 'true');
-    removePhoto.disabled = true;
+    paintPhoto(photoObjectUrl);
+    setPhotoBusy(true);
     try {
       const formData = new FormData();
       formData.append('photo', cropped, 'photo.jpg');
       const d = await api('/api/me/photo', { method: 'POST', form: formData });
-      state.me = normUser((d && (d.user || d)) || state.me);
+      applyMeResponse(d);
       me.photoUrl = state.me.photoUrl;
       me.hasCustomPhoto = state.me.hasCustomPhoto;
-      paintPhoto(state.me.photoUrl, state.me.hasCustomPhoto);
+      paintPhoto(state.me.photoUrl);
       refreshNavAvatar();
       toast('Photo updated'); haptic('success');
     } catch (err) {
-      paintPhoto(me.photoUrl, me.hasCustomPhoto);
+      paintPhoto(me.photoUrl);
       toast(err.message, true); haptic('error');
     } finally {
-      photoBtn.classList.remove('busy'); photoBtn.removeAttribute('aria-disabled');
-      removePhoto.disabled = false;
+      setPhotoBusy(false);
       if (photoObjectUrl) { URL.revokeObjectURL(photoObjectUrl); photoObjectUrl = ''; }
     }
   });
-  removePhoto.addEventListener('click', async () => {
-    removePhoto.disabled = true;
-    photoBtn.classList.add('busy'); photoBtn.setAttribute('aria-disabled', 'true');
+  async function removePhoto() {
+    setPhotoBusy(true);
     try {
       const d = await api('/api/me/photo', { method: 'DELETE' });
-      state.me = normUser((d && (d.user || d)) || state.me);
+      applyMeResponse(d);
       me.photoUrl = state.me.photoUrl;
       me.hasCustomPhoto = state.me.hasCustomPhoto;
-      paintPhoto(state.me.photoUrl, state.me.hasCustomPhoto);
+      paintPhoto(state.me.photoUrl);
       refreshNavAvatar();
       toast('Photo removed'); haptic('success');
     } catch (err) {
       toast(err.message, true); haptic('error');
     } finally {
-      removePhoto.disabled = false;
-      photoBtn.classList.remove('busy'); photoBtn.removeAttribute('aria-disabled');
+      setPhotoBusy(false);
     }
-  });
-  photoField.append(photoBtn, photoInput, photoHint, removePhoto);
-  form.appendChild(photoField);
-
-  const bannerField = el('div', 'field');
-  bannerField.appendChild(el('label', null, 'Profile banner'));
-  const bannerInput = document.createElement('input');
-  bannerInput.type = 'file';
-  bannerInput.accept = 'image/jpeg,image/png,image/webp,image/gif';
-  bannerInput.className = 'sr-only';
-  bannerInput.id = 'profile-banner-input';
-  const bannerBtn = el('label', 'banner-edit');
-  bannerBtn.htmlFor = 'profile-banner-input';
-  bannerBtn.setAttribute('aria-label', 'Change profile banner');
-  const bannerHint = el('div', 'hint', 'JPEG, PNG, WebP or GIF, up to 20 MB.');
-  const removeBanner = btn('banner-remove', 'Remove banner');
-  let bannerObjectUrl = '';
-  function paintBanner(url) {
-    bannerBtn.innerHTML = '';
-    const resolved = mediaUrl(url);
-    if (resolved) {
-      const img = el('img'); img.src = resolved; img.alt = '';
-      img.addEventListener('error', () => { img.remove(); bannerBtn.classList.add('empty'); });
-      bannerBtn.appendChild(img);
-      bannerBtn.classList.remove('empty');
-    } else {
-      bannerBtn.classList.add('empty');
-    }
-    const overlay = el('span', 'banner-edit-label');
-    overlay.append(iconEl('camera'), el('span', null, resolved ? 'Change banner' : 'Add banner'));
-    bannerBtn.appendChild(overlay);
-    removeBanner.style.display = resolved ? '' : 'none';
   }
-  paintBanner(me.bannerUrl);
+  let bannerObjectUrl = '';
   bannerInput.addEventListener('change', async () => {
     const file = bannerInput.files && bannerInput.files[0];
     bannerInput.value = '';
@@ -2522,13 +3079,12 @@ function renderEditProfile() {
     if (bannerObjectUrl) URL.revokeObjectURL(bannerObjectUrl);
     bannerObjectUrl = URL.createObjectURL(cropped);
     paintBanner(bannerObjectUrl);
-    bannerBtn.classList.add('busy'); bannerBtn.setAttribute('aria-disabled', 'true');
-    removeBanner.disabled = true;
+    setBannerBusy(true);
     try {
       const formData = new FormData();
       formData.append('banner', cropped, 'banner.jpg');
       const d = await api('/api/me/banner', { method: 'POST', form: formData });
-      state.me = normUser((d && (d.user || d)) || state.me);
+      applyMeResponse(d);
       me.bannerUrl = state.me.bannerUrl;
       paintBanner(state.me.bannerUrl);
       toast('Banner updated'); haptic('success');
@@ -2536,50 +3092,32 @@ function renderEditProfile() {
       paintBanner(me.bannerUrl);
       toast(err.message, true); haptic('error');
     } finally {
-      bannerBtn.classList.remove('busy'); bannerBtn.removeAttribute('aria-disabled');
-      removeBanner.disabled = false;
+      setBannerBusy(false);
       if (bannerObjectUrl) { URL.revokeObjectURL(bannerObjectUrl); bannerObjectUrl = ''; }
     }
   });
-  removeBanner.addEventListener('click', async () => {
-    removeBanner.disabled = true;
-    bannerBtn.classList.add('busy'); bannerBtn.setAttribute('aria-disabled', 'true');
+  async function removeBanner() {
+    setBannerBusy(true);
     try {
       const d = await api('/api/me/banner', { method: 'DELETE' });
-      state.me = normUser((d && (d.user || d)) || state.me);
+      applyMeResponse(d);
       me.bannerUrl = '';
+      if (state.me) state.me.bannerUrl = '';
       paintBanner('');
       toast('Banner removed'); haptic('success');
     } catch (err) {
       toast(err.message, true); haptic('error');
     } finally {
-      removeBanner.disabled = false;
-      bannerBtn.classList.remove('busy'); bannerBtn.removeAttribute('aria-disabled');
+      setBannerBusy(false);
     }
-  });
-  bannerField.append(bannerBtn, bannerInput, bannerHint, removeBanner);
-  form.appendChild(bannerField);
+  }
 
-  const nameIn = mkField('Display name', me.displayName, 50);
-  // Usernames are lowercase-only: capitals fold to small letters as the user
-  // types and a leading @ is stripped, so there is never a fight with the
-  // keyboard. Availability is checked live (debounced) while typing.
-  const normalizeUsernameInput = v => String(v || '').replace(/^@+/, '').toLowerCase();
-  const currentUsername = normalizeUsernameInput(me.username);
-  const userIn = mkField('Username', currentUsername, 32,
-    'Lowercase letters, numbers and underscores only.');
-  userIn.setAttribute('autocapitalize', 'none');
-  userIn.setAttribute('autocomplete', 'username');
-  userIn.setAttribute('spellcheck', 'false');
-  const usernameStatus = el('div', 'username-status');
-  usernameStatus.setAttribute('aria-live', 'polite');
-  userIn.parentElement.appendChild(usernameStatus);
-  const bioIn = mkField('Bio', me.bio, 160, '', true);
-  const row = el('div', 'btnrow edit-actions');
-  row.appendChild(btn('btn-ghost', 'Cancel', () => back('#/profile')));
-  // 'current' | 'checking' | 'available' | 'taken' | 'invalid' | 'error'
-  let usernameState = 'current';
-  const save = btn('btn-grad', 'Save', async () => {
+  /* ---- form ---- */
+  const form = el('div', 'ep-form');
+  form.append(nameField, userField, bioField);
+  scr.appendChild(form);
+
+  async function onSave() {
     const displayName = nameIn.value.trim();
     const username = normalizeUsernameInput(userIn.value.trim());
     const bio = bioIn.value.trim();
@@ -2588,37 +3126,44 @@ function renderEditProfile() {
       toast('Username must be 3-32 characters: lowercase letters, numbers and underscores only.', true); return;
     }
     if (username !== currentUsername && usernameState !== 'available') {
-      toast(usernameStatus.textContent || 'Please choose an available username.', true); return;
+      toast(usernameState === 'checking' ? 'Checking availability…'
+        : usernameStatus.textContent || 'Please choose an available username.', true); return;
     }
+    saving = true;
     save.disabled = true; save.textContent = 'Saving…';
     try {
       const d = await api('/api/me', { method: 'PATCH', body: { displayName, username, bio } });
-      state.me = normUser((d && (d.user || d)) || Object.assign({}, me, { displayName, username, bio }));
+      if (d && (d.user || d.displayName || d.username)) applyMeResponse(d);
+      else if (state.me) Object.assign(state.me, { displayName, username, bio });
       toast('Profile saved'); haptic('success');
       go('#/profile');
     } catch (err) {
       toast(err.message, true);
-      save.disabled = false; save.textContent = 'Save';
+      saving = false;
+      save.textContent = 'Save';
+      setUsernameStatus(usernameState, usernameStatus.dataset.msg || '');
     }
-  });
-  row.appendChild(save);
+  }
 
-  // Live username availability. Every keystroke bumps the sequence number,
-  // so a slow answer for an older value can never overwrite a newer one.
+  /* Live username availability. Every keystroke bumps the sequence number,
+     so a slow answer for an older value can never overwrite a newer one. */
   let usernameTimer = null;
   let usernameSeq = 0;
-  function setUsernameStatus(state, text) {
-    usernameState = state;
-    usernameStatus.textContent = text || '';
-    usernameStatus.className = 'username-status' +
-      (state === 'available' ? ' ok' :
-        state === 'taken' || state === 'invalid' || state === 'error' ? ' err' :
-        state === 'checking' ? ' checking' : '');
-    // Save stays off while a changed username is taken, invalid, still
-    // being checked, or could not be checked. The user's own current
-    // username never blocks saving.
-    save.disabled = !(state === 'current' || state === 'available');
+  function setUsernameStatus(st, text) {
+    usernameState = st;
+    usernameStatus.dataset.msg = text || '';
+    /* Own username: show the rules as a quiet hint instead of blank space. */
+    usernameStatus.textContent = text ||
+      (st === 'current' ? 'Lowercase letters, numbers and underscores only.' : '');
+    usernameStatus.className = 'ep-status' +
+      (st === 'available' ? ' ok' :
+        st === 'taken' || st === 'invalid' || st === 'error' ? ' err' : '');
+    /* Save stays off while a changed username is taken, invalid, still
+       being checked, or could not be checked — and while a save is in
+       flight. The user's own current username never blocks saving. */
+    save.disabled = saving || !(st === 'current' || st === 'available');
   }
+  setUsernameStatus('current', '');
   userIn.addEventListener('input', () => {
     const raw = userIn.value;
     const folded = normalizeUsernameInput(raw);
@@ -2656,11 +3201,8 @@ function renderEditProfile() {
     }, 400);
   });
 
-  form.appendChild(row);
-  scr.appendChild(form);
   setScreen(scr, 'profile');
 }
-
 /* ---------- Settings / About / Privacy ---------- */
 function switchRow(icon, title, sub, isOn, onToggle) {
   const row = el('div', 'setrow');
@@ -2998,6 +3540,7 @@ function parseHash() {
   return { parts: pathPart.split('/').filter(Boolean), query: new URLSearchParams(queryPart || '') };
 }
 function route() {
+  if (state.onboarding) return; /* hash changes wait until setup finishes */
   if (!state.me) return;
   closeSheet(); closePopViewer();
   const { parts, query } = parseHash();
@@ -3122,7 +3665,8 @@ async function boot() {
   }
   window.addEventListener('hashchange', route);
   if (!location.hash) history.replaceState(null, '', '#/feed');
-  route();
+  if (needsOnboarding()) renderOnboarding();
+  else route();
   refreshBadges().then(paintBadges);
 }
 
